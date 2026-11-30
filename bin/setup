@@ -28,6 +28,8 @@ Options:
   --url <url>             Target URL to display in fullscreen
   --refresh <minutes>     Auto-refresh interval in minutes (default: 30, 0 = off)
   --mode <restart|f5>     Refresh method: 'restart' (default, best for slow Pis) or 'f5'
+  --resolution <res>      Display resolution: auto, 1080p, 2k/1440p, 720p, or WxH[@Hz]
+  --output <name>         Specific display output (e.g. HDMI-A-1; default: auto-detect)
   --incognito             Launch Chromium in incognito mode
   --no-incognito          Use persistent Chromium profile (default, keeps logins)
   --boot-delay <seconds>  Wait time after desktop login before launch (default: 10)
@@ -42,6 +44,21 @@ shell_quote() {
   printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"
 }
 
+normalize_resolution() {
+  case "${1,,}" in
+    ""|auto|default) echo "auto" ;;
+    720p)            echo "1280x720" ;;
+    1080p|fhd)       echo "1920x1080" ;;
+    2k|1440p|qhd)    echo "2560x1440" ;;
+    4k|2160p|uhd)    echo "3840x2160" ;;
+    *)               echo "$1" ;;
+  esac
+}
+
+is_valid_resolution() {
+  [ "$1" = "auto" ] || [[ "$1" =~ ^[0-9]+x[0-9]+(@[0-9]+(\.[0-9]+)?([Hh][Zz])?)?$ ]]
+}
+
 # Defaults (overridden by existing config if present, then by CLI flags)
 URL=""
 REFRESH_MINUTES="30"
@@ -49,6 +66,8 @@ REFRESH_MODE="restart"
 INCOGNITO="false"
 BOOT_DELAY_SECONDS="10"
 NET_WAIT_SECONDS="90"
+RESOLUTION="auto"
+DISPLAY_OUTPUT=""
 EXTRA_CHROMIUM_ARGS=""
 
 if [ -f "$CONFIG_FILE" ]; then
@@ -59,6 +78,8 @@ fi
 CLI_URL=""
 CLI_REFRESH=""
 CLI_MODE=""
+CLI_RESOLUTION=""
+CLI_OUTPUT=""
 CLI_INCOGNITO=""
 CLI_BOOT_DELAY=""
 CLI_NET_WAIT=""
@@ -77,6 +98,14 @@ while [ $# -gt 0 ]; do
       ;;
     --mode)
       CLI_MODE="${2:?--mode requires a value}"
+      shift 2
+      ;;
+    --resolution)
+      CLI_RESOLUTION="${2:?--resolution requires a value}"
+      shift 2
+      ;;
+    --output)
+      CLI_OUTPUT="${2:?--output requires a value}"
       shift 2
       ;;
     --incognito)
@@ -118,9 +147,12 @@ done
 [ -n "$CLI_URL" ] && URL="$CLI_URL"
 [ -n "$CLI_REFRESH" ] && REFRESH_MINUTES="$CLI_REFRESH"
 [ -n "$CLI_MODE" ] && REFRESH_MODE="$CLI_MODE"
+[ -n "$CLI_RESOLUTION" ] && RESOLUTION="$(normalize_resolution "$CLI_RESOLUTION")"
+[ -n "$CLI_OUTPUT" ] && DISPLAY_OUTPUT="$CLI_OUTPUT"
 [ -n "$CLI_INCOGNITO" ] && INCOGNITO="$CLI_INCOGNITO"
 [ -n "$CLI_BOOT_DELAY" ] && BOOT_DELAY_SECONDS="$CLI_BOOT_DELAY"
 [ -n "$CLI_NET_WAIT" ] && NET_WAIT_SECONDS="$CLI_NET_WAIT"
+RESOLUTION="$(normalize_resolution "${RESOLUTION:-auto}")"
 
 CONFIGURE_RASPI=false
 INSTALL_ZRAM=false
@@ -196,7 +228,65 @@ if [ "$NON_INTERACTIVE" = false ]; then
     done
   fi
 
-  # 4. Incognito
+  # 4. Display resolution
+  echo ""
+  echo "Display resolution (lowering from 4K significantly speeds up slow Pis):"
+  echo "  1) Auto / Keep display default"
+  echo "  2) 1080p (1920x1080)     — Recommended for slow Pis & 4K TVs"
+  echo "  3) 2K / 1440p (2560x1440)"
+  echo "  4) 720p (1280x720)"
+  echo "  5) Custom (e.g. 1920x1080@60Hz)"
+  default_res_num="1"
+  case "$RESOLUTION" in
+    auto)      default_res_num="1" ;;
+    1920x1080) default_res_num="2" ;;
+    2560x1440) default_res_num="3" ;;
+    1280x720)  default_res_num="4" ;;
+    *)         default_res_num="5" ;;
+  esac
+  while true; do
+    res_hint="$default_res_num"
+    [ "$default_res_num" = "5" ] && res_hint="5: $RESOLUTION"
+    read -r -p "Choose resolution [1-5] (default: $res_hint): " res_choice
+    res_choice="${res_choice:-$default_res_num}"
+    case "$res_choice" in
+      1)
+        RESOLUTION="auto"
+        break
+        ;;
+      2)
+        RESOLUTION="1920x1080"
+        break
+        ;;
+      3)
+        RESOLUTION="2560x1440"
+        break
+        ;;
+      4)
+        RESOLUTION="1280x720"
+        break
+        ;;
+      5)
+        read -r -p "  Enter resolution (e.g. 1920x1080 or 2560x1440@60Hz) [$RESOLUTION]: " custom_res
+        custom_res="$(normalize_resolution "${custom_res:-$RESOLUTION}")"
+        if is_valid_resolution "$custom_res"; then
+          RESOLUTION="$custom_res"
+          break
+        fi
+        echo "  Invalid format. Use WxH or WxH@Hz (e.g. 1920x1080 or 2560x1440@60Hz)."
+        ;;
+      *)
+        normalized="$(normalize_resolution "$res_choice")"
+        if is_valid_resolution "$normalized"; then
+          RESOLUTION="$normalized"
+          break
+        fi
+        echo "  Please choose 1-5 or enter a resolution like 1920x1080."
+        ;;
+    esac
+  done
+
+  # 5. Incognito
   echo ""
   incog_prompt="[y/N]"
   [ "$INCOGNITO" = "true" ] && incog_prompt="[Y/n]"
@@ -252,6 +342,10 @@ if [ "$REFRESH_MODE" != "restart" ] && [ "$REFRESH_MODE" != "f5" ]; then
   echo "Error: --mode must be 'restart' or 'f5'." >&2
   exit 1
 fi
+if ! is_valid_resolution "$RESOLUTION"; then
+  echo "Error: --resolution must be 'auto', 720p/1080p/2k/4k, or WxH[@Hz] (got '$RESOLUTION')." >&2
+  exit 1
+fi
 if ! [[ "$BOOT_DELAY_SECONDS" =~ ^[0-9]+$ ]] || ! [[ "$NET_WAIT_SECONDS" =~ ^[0-9]+$ ]]; then
   echo "Error: --boot-delay and --net-wait must be non-negative integers." >&2
   exit 1
@@ -267,6 +361,8 @@ cat > "$CONFIG_FILE" <<EOF
 URL=$(shell_quote "$URL")
 REFRESH_MINUTES=$(shell_quote "$REFRESH_MINUTES")
 REFRESH_MODE=$(shell_quote "$REFRESH_MODE")
+RESOLUTION=$(shell_quote "$RESOLUTION")
+DISPLAY_OUTPUT=$(shell_quote "$DISPLAY_OUTPUT")
 INCOGNITO=$(shell_quote "$INCOGNITO")
 BOOT_DELAY_SECONDS=$(shell_quote "$BOOT_DELAY_SECONDS")
 NET_WAIT_SECONDS=$(shell_quote "$NET_WAIT_SECONDS")
@@ -310,6 +406,11 @@ if [ "$SKIP_SYSTEM" = false ]; then
     fi
   fi
 
+  if [ "$RESOLUTION" != "auto" ]; then
+    command -v wlr-randr >/dev/null 2>&1 || PKGS_TO_INSTALL+=(wlr-randr)
+    command -v xrandr >/dev/null 2>&1 || PKGS_TO_INSTALL+=(x11-xserver-utils)
+  fi
+
   if [ "$INSTALL_ZRAM" = true ]; then
     PKGS_TO_INSTALL+=(zram-tools)
   fi
@@ -334,6 +435,7 @@ echo ""
 echo "Setup complete!"
 echo "  URL:             $URL"
 echo "  Refresh:         ${REFRESH_MINUTES} min (mode: $REFRESH_MODE)"
+echo "  Resolution:      $RESOLUTION${DISPLAY_OUTPUT:+ (output: $DISPLAY_OUTPUT)}"
 echo "  Incognito:       $INCOGNITO"
 echo "  Boot delay:      ${BOOT_DELAY_SECONDS}s"
 echo ""

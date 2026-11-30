@@ -8,6 +8,7 @@ Designed for lab displays that experience abrupt power-downs and may run on slow
 - Clears Chromium crash flags & suppresses *"Restore pages?"* / keyring popups
 - Auto-refreshes on a schedule (default: every 30 minutes)
 - Defaults to clean Chromium restarts to flush memory leaks and recover frozen / *"Aw, Snap!"* tabs (with optional in-place `F5` mode)
+- Optional display resolution override (e.g. drop a 4K TV/monitor down to 1080p or 2K/1440p to cut GPU/RAM load on slower Pis)
 - Reduces microSD wear & lag by disabling Chromium disk cache
 
 ## Quick Start
@@ -24,19 +25,22 @@ cd pi-kiosk
 1. The target URL to display
 2. Auto-refresh interval in minutes (default: `30`)
 3. Refresh method (`restart` recommended for slow Pis, or in-place `f5`)
-4. Incognito mode (default: `No`, so saved logins/cookies persist across reboots)
-5. Boot settle delay in seconds (default: `10`)
-6. Optional `raspi-config` setup (Desktop Autologin + disable Screen Blanking) and `zram-tools` install
+4. Display resolution (`auto`, `1080p`, `2K/1440p`, `720p`, or custom `WxH[@Hz]`)
+5. Incognito mode (default: `No`, so saved logins/cookies persist across reboots)
+6. Boot settle delay in seconds (default: `10`)
+7. Optional `raspi-config` setup (Desktop Autologin + disable Screen Blanking) and `zram-tools` install
 
 ### Non-Interactive / Scripted Setup
 
 You can also pass flags directly (handy over SSH across multiple lab Pis):
 
 ```bash
-./bin/setup --url "https://example.com/dashboard" --refresh 30 --mode restart --non-interactive
+./bin/setup --url "https://example.com/dashboard" --refresh 30 --mode restart --resolution 1080p --non-interactive
 ```
 
 Run `./bin/setup --help` for all flags.
+
+> **Tip on 4K TVs vs monitors:** Many 4K TVs advertise `1920x1080` (1080p) and `3840x2160` (4K) but **not** `2560x1440` (2K), whereas computer monitors usually support 2K. Run `./bin/diagnose` on the Pi to see the exact modes your display advertises. To adjust web page zoom independently of resolution, you can set `EXTRA_CHROMIUM_ARGS='--force-device-scale-factor=0.8'` in `~/.config/pi-kiosk/config`.
 
 ## Updating Settings
 

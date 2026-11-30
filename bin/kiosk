@@ -61,6 +61,8 @@ REFRESH_MODE="restart"
 INCOGNITO="false"
 BOOT_DELAY_SECONDS=10
 NET_WAIT_SECONDS=90
+RESOLUTION=""
+DISPLAY_OUTPUT=""
 EXTRA_CHROMIUM_ARGS=""
 
 # shellcheck disable=SC1090
@@ -92,12 +94,99 @@ if [ -z "$CHROME" ]; then
   exit 1
 fi
 
-log "Starting pi-kiosk (url=$URL, refresh=${REFRESH_MINUTES}m, mode=$REFRESH_MODE, incognito=$INCOGNITO, chrome=$CHROME)"
+log "Starting pi-kiosk (url=$URL, refresh=${REFRESH_MINUTES}m, mode=$REFRESH_MODE, resolution=${RESOLUTION:-auto}, incognito=$INCOGNITO, chrome=$CHROME)"
 
 if [ "$NO_DELAY" = false ] && [ "$BOOT_DELAY_SECONDS" -gt 0 ]; then
   log "Waiting ${BOOT_DELAY_SECONDS}s for desktop to settle..."
   sleep "$BOOT_DELAY_SECONDS"
 fi
+
+is_wayland() {
+  [ -n "${WAYLAND_DISPLAY:-}" ] || [ "${XDG_SESSION_TYPE:-}" = "wayland" ]
+}
+
+apply_resolution() {
+  if [ -z "$RESOLUTION" ] || [ "$RESOLUTION" = "auto" ]; then
+    return 0
+  fi
+
+  local output="$DISPLAY_OUTPUT"
+  local res_base="${RESOLUTION%@*}"
+
+  if is_wayland; then
+    if ! command -v wlr-randr >/dev/null 2>&1; then
+      log "WARN: RESOLUTION='$RESOLUTION' configured, but wlr-randr is not installed (run: sudo apt install -y wlr-randr)."
+      return 0
+    fi
+
+    local randr_info
+    randr_info="$(wlr-randr 2>/dev/null || true)"
+    if [ -z "$output" ]; then
+      output="$(printf '%s\n' "$randr_info" | awk '
+        /^[^[:space:]]/ { cur=$1; if (first == "") first=$1 }
+        /^[[:space:]]+Enabled:[[:space:]]*yes/ { print cur; found=1; exit }
+        END { if (!found && first != "") print first }
+      ')"
+    fi
+    if [ -z "$output" ]; then
+      log "WARN: Could not detect active Wayland display output for resolution '$RESOLUTION'."
+      return 0
+    fi
+
+    # Skip if already running at the requested WxH (when no explicit @rate requested)
+    if [[ "$RESOLUTION" != *@* ]] && printf '%s\n' "$randr_info" | awk -v out="$output" -v res="$res_base" '
+      /^[^[:space:]]/ { in_out = ($1 == out) }
+      in_out && $1 == res && $2 == "px," && index($0, "current") > 0 { found=1; exit }
+      END { exit(found ? 0 : 1) }
+    '; then
+      return 0
+    fi
+
+    if wlr-randr --output "$output" --mode "$RESOLUTION" >/dev/null 2>&1; then
+      log "Set Wayland output '$output' resolution to $RESOLUTION."
+      sleep 1
+    else
+      log "WARN: Failed to set '$output' to '$RESOLUTION' via wlr-randr (display may not advertise this mode; run ./bin/diagnose to see supported modes)."
+    fi
+  else
+    if ! command -v xrandr >/dev/null 2>&1; then
+      log "WARN: RESOLUTION='$RESOLUTION' configured, but xrandr is not installed."
+      return 0
+    fi
+
+    local randr_info
+    randr_info="$(xrandr --query 2>/dev/null || true)"
+    if [ -z "$output" ]; then
+      output="$(printf '%s\n' "$randr_info" | awk '/ connected/ { print $1; exit }')"
+    fi
+    if [ -z "$output" ]; then
+      log "WARN: Could not detect connected X11 display output for resolution '$RESOLUTION'."
+      return 0
+    fi
+
+    if [[ "$RESOLUTION" != *@* ]] && printf '%s\n' "$randr_info" | awk -v out="$output" -v res="$res_base" '
+      /^[^[:space:]]/ { in_out = ($1 == out) }
+      in_out && $1 == res && index($0, "*") > 0 { found=1; exit }
+      END { exit(found ? 0 : 1) }
+    '; then
+      return 0
+    fi
+
+    local xrandr_cmd=(xrandr --output "$output" --mode "$res_base")
+    if [[ "$RESOLUTION" == *@* ]]; then
+      local rate="${RESOLUTION#*@}"
+      rate="${rate%[Hh][Zz]}"
+      xrandr_cmd+=(--rate "$rate")
+    fi
+
+    if "${xrandr_cmd[@]}" >/dev/null 2>&1; then
+      log "Set X11 output '$output' resolution to $RESOLUTION."
+      sleep 1
+    else
+      log "WARN: Failed to set '$output' to '$RESOLUTION' via xrandr (display may not advertise this mode; run ./bin/diagnose to see supported modes)."
+    fi
+  fi
+}
 
 # Wait for network/host to respond after a power outage (skip for local file:// URLs)
 if [[ "$URL" != file://* ]] && [ "$NET_WAIT_SECONDS" -gt 0 ] && command -v curl >/dev/null 2>&1; then
@@ -164,7 +253,7 @@ if [ "$REFRESH_MODE" = "f5" ] && [ "$REFRESH_SECONDS" -gt 0 ]; then
   (
     while true; do
       sleep "$REFRESH_SECONDS"
-      if [ "${XDG_SESSION_TYPE:-}" = "wayland" ] && command -v wtype >/dev/null 2>&1; then
+      if is_wayland && command -v wtype >/dev/null 2>&1; then
         wtype -k F5 && log "Sent Wayland F5 refresh via wtype."
       elif command -v xdotool >/dev/null 2>&1; then
         xdotool key F5 && log "Sent X11 F5 refresh via xdotool."
@@ -177,6 +266,7 @@ if [ "$REFRESH_MODE" = "f5" ] && [ "$REFRESH_SECONDS" -gt 0 ]; then
 fi
 
 while true; do
+  apply_resolution
   clear_crash_flags
   start_ts="$(date +%s)"
 
