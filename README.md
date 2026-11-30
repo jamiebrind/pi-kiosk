@@ -1,0 +1,58 @@
+# pi-kiosk
+
+Zero-fuss fullscreen Chromium kiosk automation for Raspberry Pi OS (Wayland/`labwc` and X11).
+
+Designed for lab displays that experience abrupt power-downs and may run on slower/low-RAM Raspberry Pis:
+- Auto-launches Chromium fullscreen on boot after desktop auto-login
+- Waits for network/host reachability after a power outage
+- Clears Chromium crash flags & suppresses *"Restore pages?"* / keyring popups
+- Auto-refreshes on a schedule (default: every 30 minutes)
+- Defaults to clean Chromium restarts to flush memory leaks and recover frozen / *"Aw, Snap!"* tabs (with optional in-place `F5` mode)
+- Reduces microSD wear & lag by disabling Chromium disk cache
+
+## Quick Start
+
+On the Raspberry Pi:
+
+```bash
+git clone https://github.com/jamiebrind/pi-kiosk.git
+cd pi-kiosk
+./bin/setup
+```
+
+`./bin/setup` will prompt you for:
+1. The target URL to display
+2. Auto-refresh interval in minutes (default: `30`)
+3. Refresh method (`restart` recommended for slow Pis, or in-place `f5`)
+4. Incognito mode (default: `No`, so saved logins/cookies persist across reboots)
+5. Boot settle delay in seconds (default: `10`)
+6. Optional `raspi-config` setup (Desktop Autologin + disable Screen Blanking) and `zram-tools` install
+
+### Non-Interactive / Scripted Setup
+
+You can also pass flags directly (handy over SSH across multiple lab Pis):
+
+```bash
+./bin/setup --url "https://example.com/dashboard" --refresh 30 --mode restart --non-interactive
+```
+
+Run `./bin/setup --help` for all flags.
+
+## Updating Settings
+
+Just re-run `./bin/setup` — your existing settings are pre-filled as defaults.
+
+Config is stored at `~/.config/pi-kiosk/config` and logs at `~/.local/state/pi-kiosk/kiosk.log`.
+
+## Useful Commands
+
+| Command | Description |
+| :--- | :--- |
+| `./bin/setup` | Interactive setup / update URL & options |
+| `./bin/diagnose` | Check power/thermal throttling (`vcgencmd`), RAM/swap, config, and recent logs |
+| `./bin/uninstall` | Stop kiosk and remove autostart & installed launcher (`--purge` also deletes config/logs) |
+
+## Daily Use
+
+- **Exit kiosk mode locally:** Press `Alt + F4` on a connected keyboard.
+- **Minimal `labwc` note:** `./bin/setup` installs `~/.config/autostart/pi-kiosk.desktop`, which works on standard Raspberry Pi OS Desktop (Wayland `labwc` and X11). If you use a stripped-down `labwc` setup without XDG autostart, remove `~/.config/autostart/pi-kiosk.desktop` and add `"$HOME/.local/bin/pi-kiosk" &` to `~/.config/labwc/autostart`.

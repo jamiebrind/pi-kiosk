@@ -1,0 +1,210 @@
+#!/usr/bin/env bash
+set -uo pipefail
+
+CONFIG_FILE="${PI_KIOSK_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/pi-kiosk/config}"
+STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/pi-kiosk"
+LOG_FILE="$STATE_DIR/kiosk.log"
+LOCK_FILE="/tmp/pi-kiosk-$(id -u).lock"
+NO_DELAY=false
+
+for arg in "$@"; do
+  case "$arg" in
+    --no-delay)
+      NO_DELAY=true
+      ;;
+    -h|--help)
+      cat <<'EOF'
+Usage: pi-kiosk [--no-delay]
+
+Launches Chromium in fullscreen kiosk mode using ~/.config/pi-kiosk/config.
+Run ./bin/setup first to create or update the configuration.
+EOF
+      exit 0
+      ;;
+    *)
+      echo "Unknown option: $arg" >&2
+      exit 1
+      ;;
+  esac
+done
+
+mkdir -p "$STATE_DIR"
+
+# Keep log file bounded so it never fills up an SD card
+if [ -f "$LOG_FILE" ] && [ "$(wc -c < "$LOG_FILE")" -gt 262144 ]; then
+  tail -n 200 "$LOG_FILE" > "${LOG_FILE}.tmp" && mv "${LOG_FILE}.tmp" "$LOG_FILE"
+fi
+
+log() {
+  printf '%s [pi-kiosk] %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" >> "$LOG_FILE"
+}
+
+# Prevent duplicate kiosk instances from fighting for RAM
+if command -v flock >/dev/null 2>&1; then
+  exec 9>"$LOCK_FILE"
+  if ! flock -n 9; then
+    log "Another pi-kiosk instance is already running; exiting."
+    exit 0
+  fi
+fi
+
+if [ ! -f "$CONFIG_FILE" ]; then
+  log "ERROR: Config file not found at $CONFIG_FILE. Run ./bin/setup first."
+  echo "Config file not found at $CONFIG_FILE. Run ./bin/setup first." >&2
+  exit 1
+fi
+
+# Defaults (overridden by config file)
+URL=""
+REFRESH_MINUTES=30
+REFRESH_MODE="restart"
+INCOGNITO="false"
+BOOT_DELAY_SECONDS=10
+NET_WAIT_SECONDS=90
+EXTRA_CHROMIUM_ARGS=""
+
+# shellcheck disable=SC1090
+source "$CONFIG_FILE"
+
+if [ -z "$URL" ]; then
+  log "ERROR: URL is empty in $CONFIG_FILE."
+  echo "URL is empty in $CONFIG_FILE." >&2
+  exit 1
+fi
+
+if ! [[ "$REFRESH_MINUTES" =~ ^[0-9]+$ ]]; then
+  log "WARN: Invalid REFRESH_MINUTES='$REFRESH_MINUTES'; defaulting to 30."
+  REFRESH_MINUTES=30
+fi
+if ! [[ "$BOOT_DELAY_SECONDS" =~ ^[0-9]+$ ]]; then
+  BOOT_DELAY_SECONDS=10
+fi
+if ! [[ "$NET_WAIT_SECONDS" =~ ^[0-9]+$ ]]; then
+  NET_WAIT_SECONDS=90
+fi
+
+REFRESH_SECONDS=$((REFRESH_MINUTES * 60))
+
+CHROME="${PI_KIOSK_CHROME:-$(command -v chromium || command -v chromium-browser || true)}"
+if [ -z "$CHROME" ]; then
+  log "ERROR: Chromium not found (checked 'chromium' and 'chromium-browser')."
+  echo "Chromium not found. Install it with: sudo apt install -y chromium" >&2
+  exit 1
+fi
+
+log "Starting pi-kiosk (url=$URL, refresh=${REFRESH_MINUTES}m, mode=$REFRESH_MODE, incognito=$INCOGNITO, chrome=$CHROME)"
+
+if [ "$NO_DELAY" = false ] && [ "$BOOT_DELAY_SECONDS" -gt 0 ]; then
+  log "Waiting ${BOOT_DELAY_SECONDS}s for desktop to settle..."
+  sleep "$BOOT_DELAY_SECONDS"
+fi
+
+# Wait for network/host to respond after a power outage (skip for local file:// URLs)
+if [[ "$URL" != file://* ]] && [ "$NET_WAIT_SECONDS" -gt 0 ] && command -v curl >/dev/null 2>&1; then
+  elapsed=0
+  reached=false
+  while [ "$elapsed" -lt "$NET_WAIT_SECONDS" ]; do
+    if curl -sS --max-time 3 -o /dev/null "$URL" 2>/dev/null; then
+      reached=true
+      break
+    fi
+    sleep 3
+    elapsed=$((elapsed + 3))
+  done
+  if [ "$reached" = true ]; then
+    log "Target URL reachable (after ${elapsed}s)."
+  else
+    log "WARN: Target URL not reachable after ${NET_WAIT_SECONDS}s; launching Chromium anyway."
+  fi
+fi
+
+CHROME_ARGS=(
+  --kiosk
+  --noerrdialogs
+  --disable-infobars
+  --disable-session-crashed-bubble
+  --no-first-run
+  --password-store=basic
+  --disk-cache-dir=/dev/null
+  --disk-cache-size=1
+  --disable-background-networking
+  --disable-sync
+  --disable-translate
+  --check-for-update-interval=31536000
+)
+
+if [ "$INCOGNITO" = "true" ]; then
+  CHROME_ARGS+=(--incognito)
+fi
+
+if [ -n "$EXTRA_CHROMIUM_ARGS" ]; then
+  # shellcheck disable=SC2206
+  read -r -a extra_args_arr <<< "$EXTRA_CHROMIUM_ARGS"
+  CHROME_ARGS+=("${extra_args_arr[@]}")
+fi
+
+PREFS="$HOME/.config/chromium/Default/Preferences"
+
+clear_crash_flags() {
+  if [ -f "$PREFS" ]; then
+    sed -i 's/"exited_cleanly":[[:space:]]*false/"exited_cleanly":true/g' "$PREFS" 2>/dev/null || true
+    sed -i 's/"exit_type":[[:space:]]*"Crashed"/"exit_type":"Normal"/g' "$PREFS" 2>/dev/null || true
+  fi
+}
+
+REFRESH_PID=""
+cleanup() {
+  if [ -n "$REFRESH_PID" ]; then
+    kill "$REFRESH_PID" 2>/dev/null || true
+  fi
+}
+trap cleanup EXIT TERM INT
+
+if [ "$REFRESH_MODE" = "f5" ] && [ "$REFRESH_SECONDS" -gt 0 ]; then
+  (
+    while true; do
+      sleep "$REFRESH_SECONDS"
+      if [ "${XDG_SESSION_TYPE:-}" = "wayland" ] && command -v wtype >/dev/null 2>&1; then
+        wtype -k F5 && log "Sent Wayland F5 refresh via wtype."
+      elif command -v xdotool >/dev/null 2>&1; then
+        xdotool key F5 && log "Sent X11 F5 refresh via xdotool."
+      else
+        log "WARN: Neither wtype nor xdotool available for F5 refresh."
+      fi
+    done
+  ) &
+  REFRESH_PID=$!
+fi
+
+while true; do
+  clear_crash_flags
+  start_ts="$(date +%s)"
+
+  if [ "$REFRESH_MODE" = "restart" ] && [ "$REFRESH_SECONDS" -gt 0 ]; then
+    set +e
+    timeout -k 15 -s TERM "$REFRESH_SECONDS" "$CHROME" "${CHROME_ARGS[@]}" "$URL"
+    status=$?
+    set -e
+  else
+    set +e
+    "$CHROME" "${CHROME_ARGS[@]}" "$URL"
+    status=$?
+    set -e
+  fi
+
+  elapsed=$(( $(date +%s) - start_ts ))
+
+  if [ "$status" -eq 0 ]; then
+    log "Chromium closed cleanly (exit 0); stopping kiosk."
+    break
+  elif [ "$REFRESH_MODE" = "restart" ] && [ "$REFRESH_SECONDS" -gt 0 ] && { [ "$status" -eq 124 ] || { [ "$status" -eq 137 ] && [ "$elapsed" -ge "$REFRESH_SECONDS" ]; }; }; then
+    log "Scheduled ${REFRESH_MINUTES}-minute restart (exit $status); relaunching Chromium..."
+    sleep 3
+  elif [ "$status" -eq 137 ]; then
+    log "WARN: Chromium was SIGKILLed after ${elapsed}s (exit 137, possible OOM); relaunching in 5s..."
+    sleep 5
+  else
+    log "WARN: Chromium exited unexpectedly after ${elapsed}s (exit $status); relaunching in 5s..."
+    sleep 5
+  fi
+done

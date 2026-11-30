@@ -1,0 +1,373 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+KIOSK_SRC="$SCRIPT_DIR/kiosk"
+
+CONFIG_DIR="${PI_KIOSK_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/pi-kiosk}"
+CONFIG_FILE="$CONFIG_DIR/config"
+INSTALL_BIN_DIR="${PI_KIOSK_BIN_DIR:-$HOME/.local/bin}"
+INSTALL_BIN="$INSTALL_BIN_DIR/pi-kiosk"
+AUTOSTART_DIR="${PI_KIOSK_AUTOSTART_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/autostart}"
+AUTOSTART_FILE="$AUTOSTART_DIR/pi-kiosk.desktop"
+
+if [ "$(id -u)" -eq 0 ]; then
+  echo "Please run ./bin/setup as your normal desktop user (do NOT use sudo)." >&2
+  echo "This script will call sudo automatically only for system settings if needed." >&2
+  exit 1
+fi
+
+usage() {
+  cat <<'EOF'
+Usage: ./bin/setup [options]
+
+Interactive setup for Raspberry Pi Chromium kiosk mode.
+Pass flags to pre-fill values or run non-interactively.
+
+Options:
+  --url <url>             Target URL to display in fullscreen
+  --refresh <minutes>     Auto-refresh interval in minutes (default: 30, 0 = off)
+  --mode <restart|f5>     Refresh method: 'restart' (default, best for slow Pis) or 'f5'
+  --incognito             Launch Chromium in incognito mode
+  --no-incognito          Use persistent Chromium profile (default, keeps logins)
+  --boot-delay <seconds>  Wait time after desktop login before launch (default: 10)
+  --net-wait <seconds>    Max wait time for network after power-on (default: 90)
+  --skip-system           Skip raspi-config and apt package installation steps
+  --non-interactive       Do not prompt; use provided flags / existing config / defaults
+  -h, --help              Show this help message
+EOF
+}
+
+shell_quote() {
+  printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"
+}
+
+# Defaults (overridden by existing config if present, then by CLI flags)
+URL=""
+REFRESH_MINUTES="30"
+REFRESH_MODE="restart"
+INCOGNITO="false"
+BOOT_DELAY_SECONDS="10"
+NET_WAIT_SECONDS="90"
+EXTRA_CHROMIUM_ARGS=""
+
+if [ -f "$CONFIG_FILE" ]; then
+  # shellcheck disable=SC1090
+  source "$CONFIG_FILE"
+fi
+
+CLI_URL=""
+CLI_REFRESH=""
+CLI_MODE=""
+CLI_INCOGNITO=""
+CLI_BOOT_DELAY=""
+CLI_NET_WAIT=""
+SKIP_SYSTEM=false
+NON_INTERACTIVE=false
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --url)
+      CLI_URL="${2:?--url requires a value}"
+      shift 2
+      ;;
+    --refresh)
+      CLI_REFRESH="${2:?--refresh requires a value}"
+      shift 2
+      ;;
+    --mode)
+      CLI_MODE="${2:?--mode requires a value}"
+      shift 2
+      ;;
+    --incognito)
+      CLI_INCOGNITO="true"
+      shift
+      ;;
+    --no-incognito)
+      CLI_INCOGNITO="false"
+      shift
+      ;;
+    --boot-delay)
+      CLI_BOOT_DELAY="${2:?--boot-delay requires a value}"
+      shift 2
+      ;;
+    --net-wait)
+      CLI_NET_WAIT="${2:?--net-wait requires a value}"
+      shift 2
+      ;;
+    --skip-system)
+      SKIP_SYSTEM=true
+      shift
+      ;;
+    --non-interactive)
+      NON_INTERACTIVE=true
+      shift
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      echo "Unknown option: $1" >&2
+      usage >&2
+      exit 1
+      ;;
+  esac
+done
+
+[ -n "$CLI_URL" ] && URL="$CLI_URL"
+[ -n "$CLI_REFRESH" ] && REFRESH_MINUTES="$CLI_REFRESH"
+[ -n "$CLI_MODE" ] && REFRESH_MODE="$CLI_MODE"
+[ -n "$CLI_INCOGNITO" ] && INCOGNITO="$CLI_INCOGNITO"
+[ -n "$CLI_BOOT_DELAY" ] && BOOT_DELAY_SECONDS="$CLI_BOOT_DELAY"
+[ -n "$CLI_NET_WAIT" ] && NET_WAIT_SECONDS="$CLI_NET_WAIT"
+
+CONFIGURE_RASPI=false
+INSTALL_ZRAM=false
+
+if [ "$NON_INTERACTIVE" = false ]; then
+  echo "=========================================="
+  echo "  Raspberry Pi Chromium Kiosk Setup"
+  echo "=========================================="
+  echo ""
+
+  # 1. URL
+  while true; do
+    if [ -n "$URL" ]; then
+      read -r -p "Target URL [$URL]: " input_url
+      input_url="${input_url:-$URL}"
+    else
+      read -r -p "Target URL (e.g. https://example.com): " input_url
+    fi
+
+    if [ -z "$input_url" ]; then
+      echo "  URL cannot be empty."
+      continue
+    fi
+
+    if [[ "$input_url" != http://* && "$input_url" != https://* && "$input_url" != file://* ]]; then
+      read -r -p "  No http:// or https:// prefix found. Use 'https://$input_url'? [Y/n]: " add_scheme
+      if [[ ! "$add_scheme" =~ ^[Nn]$ ]]; then
+        input_url="https://$input_url"
+      else
+        continue
+      fi
+    fi
+
+    URL="$input_url"
+    break
+  done
+
+  # 2. Refresh interval
+  while true; do
+    read -r -p "Auto-refresh interval in minutes (0 to disable) [$REFRESH_MINUTES]: " input_refresh
+    input_refresh="${input_refresh:-$REFRESH_MINUTES}"
+    if [[ "$input_refresh" =~ ^[0-9]+$ ]]; then
+      REFRESH_MINUTES="$input_refresh"
+      break
+    fi
+    echo "  Please enter a whole number (e.g. 30, or 0 to disable)."
+  done
+
+  # 3. Refresh mode
+  if [ "$REFRESH_MINUTES" -gt 0 ]; then
+    echo ""
+    echo "Refresh method:"
+    echo "  1) Restart Chromium (Recommended for slow/low-RAM Pis; flushes memory leaks & recovers frozen tabs)"
+    echo "  2) In-place F5 key  (No reload blink; uses wtype/xdotool)"
+    default_mode_num="1"
+    [ "$REFRESH_MODE" = "f5" ] && default_mode_num="2"
+    while true; do
+      read -r -p "Choose refresh method [1/2] (default: $default_mode_num): " mode_choice
+      mode_choice="${mode_choice:-$default_mode_num}"
+      case "$mode_choice" in
+        1|restart)
+          REFRESH_MODE="restart"
+          break
+          ;;
+        2|f5)
+          REFRESH_MODE="f5"
+          break
+          ;;
+        *)
+          echo "  Please enter 1 or 2."
+          ;;
+      esac
+    done
+  fi
+
+  # 4. Incognito
+  echo ""
+  incog_prompt="[y/N]"
+  [ "$INCOGNITO" = "true" ] && incog_prompt="[Y/n]"
+  read -r -p "Use incognito mode? (Keep 'N' if the page needs saved logins/cookies) $incog_prompt: " input_incog
+  if [ -n "$input_incog" ]; then
+    if [[ "$input_incog" =~ ^[Yy]$ ]]; then
+      INCOGNITO="true"
+    else
+      INCOGNITO="false"
+    fi
+  fi
+
+  # 5. Boot settle delay
+  while true; do
+    read -r -p "Boot settle delay in seconds (helps on slower Pis) [$BOOT_DELAY_SECONDS]: " input_delay
+    input_delay="${input_delay:-$BOOT_DELAY_SECONDS}"
+    if [[ "$input_delay" =~ ^[0-9]+$ ]]; then
+      BOOT_DELAY_SECONDS="$input_delay"
+      break
+    fi
+    echo "  Please enter a whole number of seconds."
+  done
+
+  # 6. Raspberry Pi OS system settings
+  if [ "$SKIP_SYSTEM" = false ]; then
+    if command -v raspi-config >/dev/null 2>&1; then
+      echo ""
+      read -r -p "Enable Desktop Autologin and disable Screen Blanking via raspi-config? [Y/n]: " input_raspi
+      if [[ ! "$input_raspi" =~ ^[Nn]$ ]]; then
+        CONFIGURE_RASPI=true
+      fi
+    fi
+
+    if command -v apt-get >/dev/null 2>&1 && ! grep -q "zram" /proc/swaps 2>/dev/null; then
+      read -r -p "Install zram-tools (compressed in-RAM swap; speeds up slow/low-RAM Pis)? [y/N]: " input_zram
+      if [[ "$input_zram" =~ ^[Yy]$ ]]; then
+        INSTALL_ZRAM=true
+      fi
+    fi
+  fi
+fi
+
+# Validate final settings
+if [ -z "$URL" ]; then
+  echo "Error: Target URL is required (use --url <url>)." >&2
+  exit 1
+fi
+if ! [[ "$REFRESH_MINUTES" =~ ^[0-9]+$ ]]; then
+  echo "Error: --refresh must be a non-negative integer." >&2
+  exit 1
+fi
+if [ "$REFRESH_MODE" != "restart" ] && [ "$REFRESH_MODE" != "f5" ]; then
+  echo "Error: --mode must be 'restart' or 'f5'." >&2
+  exit 1
+fi
+if ! [[ "$BOOT_DELAY_SECONDS" =~ ^[0-9]+$ ]] || ! [[ "$NET_WAIT_SECONDS" =~ ^[0-9]+$ ]]; then
+  echo "Error: --boot-delay and --net-wait must be non-negative integers." >&2
+  exit 1
+fi
+
+echo ""
+echo "Installing pi-kiosk..."
+
+# Install config
+mkdir -p "$CONFIG_DIR"
+cat > "$CONFIG_FILE" <<EOF
+# pi-kiosk configuration (re-run ./bin/setup to update)
+URL=$(shell_quote "$URL")
+REFRESH_MINUTES=$(shell_quote "$REFRESH_MINUTES")
+REFRESH_MODE=$(shell_quote "$REFRESH_MODE")
+INCOGNITO=$(shell_quote "$INCOGNITO")
+BOOT_DELAY_SECONDS=$(shell_quote "$BOOT_DELAY_SECONDS")
+NET_WAIT_SECONDS=$(shell_quote "$NET_WAIT_SECONDS")
+EXTRA_CHROMIUM_ARGS=$(shell_quote "$EXTRA_CHROMIUM_ARGS")
+EOF
+chmod 600 "$CONFIG_FILE"
+echo "  Wrote config:    $CONFIG_FILE"
+
+# Install kiosk launcher binary
+mkdir -p "$INSTALL_BIN_DIR"
+cp "$KIOSK_SRC" "$INSTALL_BIN"
+chmod +x "$INSTALL_BIN"
+echo "  Installed bin:   $INSTALL_BIN"
+
+# Install XDG desktop autostart entry (works on both Wayland/labwc and X11)
+mkdir -p "$AUTOSTART_DIR"
+cat > "$AUTOSTART_FILE" <<EOF
+[Desktop Entry]
+Type=Application
+Name=Pi Chromium Kiosk
+Comment=Auto-start Chromium in fullscreen kiosk mode
+Exec=$INSTALL_BIN
+X-GNOME-Autostart-enabled=true
+EOF
+echo "  Wrote autostart: $AUTOSTART_FILE"
+
+# Optional system-level packages & raspi-config
+if [ "$SKIP_SYSTEM" = false ]; then
+  PKGS_TO_INSTALL=()
+
+  if ! command -v chromium >/dev/null 2>&1 && ! command -v chromium-browser >/dev/null 2>&1; then
+    PKGS_TO_INSTALL+=(chromium)
+  fi
+
+  if [ "$REFRESH_MODE" = "f5" ] && [ "$REFRESH_MINUTES" -gt 0 ]; then
+    if [ "${XDG_SESSION_TYPE:-}" = "wayland" ]; then
+      command -v wtype >/dev/null 2>&1 || PKGS_TO_INSTALL+=(wtype)
+    else
+      command -v xdotool >/dev/null 2>&1 || PKGS_TO_INSTALL+=(xdotool)
+      command -v wtype >/dev/null 2>&1 || PKGS_TO_INSTALL+=(wtype)
+    fi
+  fi
+
+  if [ "$INSTALL_ZRAM" = true ]; then
+    PKGS_TO_INSTALL+=(zram-tools)
+  fi
+
+  if [ "${#PKGS_TO_INSTALL[@]}" -gt 0 ] && command -v apt-get >/dev/null 2>&1; then
+    echo "  Installing packages: ${PKGS_TO_INSTALL[*]}"
+    sudo apt-get update
+    sudo apt-get install -y "${PKGS_TO_INSTALL[@]}"
+    if [ "$INSTALL_ZRAM" = true ] && systemctl list-unit-files zramswap.service >/dev/null 2>&1; then
+      sudo systemctl enable --now zramswap.service || true
+    fi
+  fi
+
+  if [ "$CONFIGURE_RASPI" = true ] && command -v raspi-config >/dev/null 2>&1; then
+    echo "  Configuring Desktop Autologin (B4) and disabling Screen Blanking..."
+    sudo raspi-config nonint do_boot_behaviour B4
+    sudo raspi-config nonint do_blanking 1
+  fi
+fi
+
+echo ""
+echo "Setup complete!"
+echo "  URL:             $URL"
+echo "  Refresh:         ${REFRESH_MINUTES} min (mode: $REFRESH_MODE)"
+echo "  Incognito:       $INCOGNITO"
+echo "  Boot delay:      ${BOOT_DELAY_SECONDS}s"
+echo ""
+echo "Tips:"
+echo "  - Press Alt+F4 on a connected keyboard to exit kiosk mode."
+echo "  - Re-run ./bin/setup anytime to change the URL or settings."
+echo "  - Run ./bin/diagnose to check power throttling, RAM/swap, and logs."
+
+if [ "$NON_INTERACTIVE" = false ]; then
+  echo ""
+  echo "What would you like to do now?"
+  echo "  1) Reboot now (recommended to test automatic startup)"
+  echo "  2) Start kiosk now (without rebooting)"
+  echo "  3) Finish (kiosk will start on next reboot)"
+  read -r -p "Choose [1/2/3] (default: 3): " post_action
+  post_action="${post_action:-3}"
+  case "$post_action" in
+    1)
+      echo "Rebooting..."
+      sudo reboot
+      ;;
+    2)
+      if [ -z "${DISPLAY:-}" ] && [ -z "${WAYLAND_DISPLAY:-}" ]; then
+        echo "No graphical DISPLAY/WAYLAND_DISPLAY detected in this shell (e.g. plain SSH)."
+        echo "Reboot the Pi (sudo reboot) so the desktop session starts the kiosk automatically."
+      else
+        pkill -f "$INSTALL_BIN" 2>/dev/null || true
+        sleep 1
+        nohup "$INSTALL_BIN" --no-delay >/dev/null 2>&1 &
+        echo "Kiosk started in background (logs: ~/.local/state/pi-kiosk/kiosk.log)."
+      fi
+      ;;
+    *)
+      echo "Done. Reboot when ready with: sudo reboot"
+      ;;
+  esac
+fi

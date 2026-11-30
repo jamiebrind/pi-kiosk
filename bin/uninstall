@@ -1,0 +1,52 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+CONFIG_DIR="${PI_KIOSK_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/pi-kiosk}"
+STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/pi-kiosk"
+INSTALL_BIN="${PI_KIOSK_BIN_DIR:-$HOME/.local/bin}/pi-kiosk"
+AUTOSTART_FILE="${PI_KIOSK_AUTOSTART_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/autostart}/pi-kiosk.desktop"
+
+PURGE=false
+for arg in "$@"; do
+  case "$arg" in
+    --purge)
+      PURGE=true
+      ;;
+    -h|--help)
+      echo "Usage: ./bin/uninstall [--purge]"
+      echo "  Removes pi-kiosk autostart and launcher. Pass --purge to also delete saved config & logs."
+      exit 0
+      ;;
+    *)
+      echo "Unknown option: $arg" >&2
+      exit 1
+      ;;
+  esac
+done
+
+echo "Stopping any running pi-kiosk process..."
+pkill -f "$INSTALL_BIN" 2>/dev/null || true
+
+if [ -f "$AUTOSTART_FILE" ]; then
+  rm -f "$AUTOSTART_FILE"
+  echo "  Removed: $AUTOSTART_FILE"
+fi
+
+if [ -f "$INSTALL_BIN" ]; then
+  rm -f "$INSTALL_BIN"
+  echo "  Removed: $INSTALL_BIN"
+fi
+
+if [ "$PURGE" = false ] && { [ -d "$CONFIG_DIR" ] || [ -d "$STATE_DIR" ]; }; then
+  read -r -p "Also delete saved config ($CONFIG_DIR) and logs ($STATE_DIR)? [y/N]: " ans
+  if [[ "$ans" =~ ^[Yy]$ ]]; then
+    PURGE=true
+  fi
+fi
+
+if [ "$PURGE" = true ]; then
+  rm -rf "$CONFIG_DIR" "$STATE_DIR"
+  echo "  Removed: $CONFIG_DIR and $STATE_DIR"
+fi
+
+echo "pi-kiosk uninstalled."
