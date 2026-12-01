@@ -26,21 +26,26 @@ cd pi-kiosk
 2. Auto-refresh interval in minutes (default: `30`)
 3. Refresh method (`restart` recommended for slow Pis, or in-place `f5`)
 4. Display resolution (`auto`, `1080p`, `2K/1440p`, `720p`, or custom `WxH[@Hz]`)
-5. Incognito mode (default: `No`, so saved logins/cookies persist across reboots)
-6. Boot settle delay in seconds (default: `10`)
-7. Optional `raspi-config` setup (Desktop Autologin + disable Screen Blanking) and `zram-tools` install
+5. Page zoom percentage (`25`–`300`, e.g. `75`, `80`, `100`, `125`; default: `100%`)
+6. Incognito mode (default: `No`, so saved logins/cookies persist across reboots)
+7. Boot settle delay in seconds (default: `10`)
+8. Optional `raspi-config` setup (Desktop Autologin + disable Screen Blanking) and `zram-tools` install (pass `--skip-system` if you don't have `sudo`)
 
 ### Non-Interactive / Scripted Setup
 
 You can also pass flags directly (handy over SSH across multiple lab Pis):
 
 ```bash
-./bin/setup --url "https://example.com/dashboard" --refresh 30 --mode restart --resolution 1080p --non-interactive
+./bin/setup --url "https://example.com/dashboard" --refresh 30 --mode restart --resolution 1080p --zoom 80 --non-interactive
 ```
 
 Run `./bin/setup --help` for all flags.
 
-> **Tip on 4K TVs vs monitors:** Many 4K TVs advertise `1920x1080` (1080p) and `3840x2160` (4K) but **not** `2560x1440` (2K), whereas computer monitors usually support 2K. Run `./bin/diagnose` on the Pi to see the exact modes your display advertises. To adjust web page zoom independently of resolution, you can set `EXTRA_CHROMIUM_ARGS='--force-device-scale-factor=0.8'` in `~/.config/pi-kiosk/config`.
+> **Tip on 4K TVs vs monitors:** Many 4K TVs advertise `1920x1080` (1080p) and `3840x2160` (4K) but **not** `2560x1440` (2K), whereas computer monitors usually support 2K. Run `./bin/diagnose` on the Pi to see the exact modes your display advertises.
+
+> **Tip on page zoom under Wayland:** `--zoom` passes Chromium's `--force-device-scale-factor`. If your Chromium/Wayland build ignores fractional scale factors, you can press `Ctrl + -` / `Ctrl + +` inside Chromium once (it saves per-site zoom in your profile), or add `EXTRA_CHROMIUM_ARGS='--ozone-platform=x11'` in `~/.config/pi-kiosk/config`.
+
+> **Tip on logins / keyring popups:** By default `pi-kiosk` uses Chromium's normal desktop cookie store (`PASSWORD_STORE='system'`) so existing signed-in sessions keep working. Run `~/.local/bin/pi-kiosk --login` anytime to open Chromium windowed and sign in. Only pass `--password-store basic` if your Pi shows an *"Unlock Login Keyring"* popup on boot (note: switching password stores requires signing in once under the new store).
 
 ## Updating Settings
 

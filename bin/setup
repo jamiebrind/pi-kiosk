@@ -30,6 +30,9 @@ Options:
   --mode <restart|f5>     Refresh method: 'restart' (default, best for slow Pis) or 'f5'
   --resolution <res>      Display resolution: auto, 1080p, 2k/1440p, 720p, or WxH[@Hz]
   --output <name>         Specific display output (e.g. HDMI-A-1; default: auto-detect)
+  --zoom <percent>        Page zoom percentage 25-300 (e.g. 80, 80%, or 0.8; default: 100)
+  --password-store <mode> Cookie/password store: 'system' (default, keeps existing Chrome
+                          logins) or 'basic' (avoids keyring unlock popups on some setups)
   --incognito             Launch Chromium in incognito mode
   --no-incognito          Use persistent Chromium profile (default, keeps logins)
   --boot-delay <seconds>  Wait time after desktop login before launch (default: 10)
@@ -59,6 +62,31 @@ is_valid_resolution() {
   [ "$1" = "auto" ] || [[ "$1" =~ ^[0-9]+x[0-9]+(@[0-9]+(\.[0-9]+)?([Hh][Zz])?)?$ ]]
 }
 
+normalize_zoom() {
+  local raw="${1%\%}"
+  raw="${raw//[[:space:]]/}"
+  if [ -z "$raw" ]; then
+    echo "100"
+    return 0
+  fi
+  if [[ "$raw" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
+    LC_ALL=C awk -v v="$raw" 'BEGIN {
+      if (v > 0 && v <= 3) {
+        pct = int(v * 100 + 0.5)
+      } else {
+        pct = int(v + 0.5)
+      }
+      if (pct >= 25 && pct <= 300) {
+        printf "%d\n", pct
+      } else {
+        exit 1
+      }
+    }'
+    return $?
+  fi
+  return 1
+}
+
 # Defaults (overridden by existing config if present, then by CLI flags)
 URL=""
 REFRESH_MINUTES="30"
@@ -68,6 +96,8 @@ BOOT_DELAY_SECONDS="10"
 NET_WAIT_SECONDS="90"
 RESOLUTION="auto"
 DISPLAY_OUTPUT=""
+ZOOM_PERCENT="100"
+PASSWORD_STORE="system"
 EXTRA_CHROMIUM_ARGS=""
 
 if [ -f "$CONFIG_FILE" ]; then
@@ -80,6 +110,8 @@ CLI_REFRESH=""
 CLI_MODE=""
 CLI_RESOLUTION=""
 CLI_OUTPUT=""
+CLI_ZOOM=""
+CLI_PASSWORD_STORE=""
 CLI_INCOGNITO=""
 CLI_BOOT_DELAY=""
 CLI_NET_WAIT=""
@@ -106,6 +138,14 @@ while [ $# -gt 0 ]; do
       ;;
     --output)
       CLI_OUTPUT="${2:?--output requires a value}"
+      shift 2
+      ;;
+    --zoom)
+      CLI_ZOOM="${2:?--zoom requires a value}"
+      shift 2
+      ;;
+    --password-store)
+      CLI_PASSWORD_STORE="${2:?--password-store requires a value}"
       shift 2
       ;;
     --incognito)
@@ -149,6 +189,13 @@ done
 [ -n "$CLI_MODE" ] && REFRESH_MODE="$CLI_MODE"
 [ -n "$CLI_RESOLUTION" ] && RESOLUTION="$(normalize_resolution "$CLI_RESOLUTION")"
 [ -n "$CLI_OUTPUT" ] && DISPLAY_OUTPUT="$CLI_OUTPUT"
+if [ -n "$CLI_ZOOM" ]; then
+  if ! ZOOM_PERCENT="$(normalize_zoom "$CLI_ZOOM")"; then
+    echo "Error: --zoom must be a percentage between 25 and 300 (e.g. 80, 80%, or 0.8; got '$CLI_ZOOM')." >&2
+    exit 1
+  fi
+fi
+[ -n "$CLI_PASSWORD_STORE" ] && PASSWORD_STORE="$CLI_PASSWORD_STORE"
 [ -n "$CLI_INCOGNITO" ] && INCOGNITO="$CLI_INCOGNITO"
 [ -n "$CLI_BOOT_DELAY" ] && BOOT_DELAY_SECONDS="$CLI_BOOT_DELAY"
 [ -n "$CLI_NET_WAIT" ] && NET_WAIT_SECONDS="$CLI_NET_WAIT"
@@ -286,7 +333,19 @@ if [ "$NON_INTERACTIVE" = false ]; then
     esac
   done
 
-  # 5. Incognito
+  # 5. Page zoom
+  echo ""
+  while true; do
+    read -r -p "Page zoom percentage (25-300, e.g. 75, 80, 100, 125) [${ZOOM_PERCENT}%]: " input_zoom
+    input_zoom="${input_zoom:-$ZOOM_PERCENT}"
+    if normalized_zoom="$(normalize_zoom "$input_zoom")"; then
+      ZOOM_PERCENT="$normalized_zoom"
+      break
+    fi
+    echo "  Please enter a percentage between 25 and 300 (e.g. 80, 80%, or 0.8)."
+  done
+
+  # 6. Incognito
   echo ""
   incog_prompt="[y/N]"
   [ "$INCOGNITO" = "true" ] && incog_prompt="[Y/n]"
@@ -346,6 +405,14 @@ if ! is_valid_resolution "$RESOLUTION"; then
   echo "Error: --resolution must be 'auto', 720p/1080p/2k/4k, or WxH[@Hz] (got '$RESOLUTION')." >&2
   exit 1
 fi
+if ! ZOOM_PERCENT="$(normalize_zoom "$ZOOM_PERCENT")"; then
+  echo "Error: --zoom must be a percentage between 25 and 300 (got '$ZOOM_PERCENT')." >&2
+  exit 1
+fi
+if [ "$PASSWORD_STORE" != "system" ] && [ "$PASSWORD_STORE" != "basic" ]; then
+  echo "Error: --password-store must be 'system' or 'basic' (got '$PASSWORD_STORE')." >&2
+  exit 1
+fi
 if ! [[ "$BOOT_DELAY_SECONDS" =~ ^[0-9]+$ ]] || ! [[ "$NET_WAIT_SECONDS" =~ ^[0-9]+$ ]]; then
   echo "Error: --boot-delay and --net-wait must be non-negative integers." >&2
   exit 1
@@ -363,6 +430,8 @@ REFRESH_MINUTES=$(shell_quote "$REFRESH_MINUTES")
 REFRESH_MODE=$(shell_quote "$REFRESH_MODE")
 RESOLUTION=$(shell_quote "$RESOLUTION")
 DISPLAY_OUTPUT=$(shell_quote "$DISPLAY_OUTPUT")
+ZOOM_PERCENT=$(shell_quote "$ZOOM_PERCENT")
+PASSWORD_STORE=$(shell_quote "$PASSWORD_STORE")
 INCOGNITO=$(shell_quote "$INCOGNITO")
 BOOT_DELAY_SECONDS=$(shell_quote "$BOOT_DELAY_SECONDS")
 NET_WAIT_SECONDS=$(shell_quote "$NET_WAIT_SECONDS")
@@ -407,8 +476,12 @@ if [ "$SKIP_SYSTEM" = false ]; then
   fi
 
   if [ "$RESOLUTION" != "auto" ]; then
-    command -v wlr-randr >/dev/null 2>&1 || PKGS_TO_INSTALL+=(wlr-randr)
-    command -v xrandr >/dev/null 2>&1 || PKGS_TO_INSTALL+=(x11-xserver-utils)
+    if [ -n "${WAYLAND_DISPLAY:-}" ] || [ "${XDG_SESSION_TYPE:-}" = "wayland" ]; then
+      command -v wlr-randr >/dev/null 2>&1 || PKGS_TO_INSTALL+=(wlr-randr)
+    else
+      command -v wlr-randr >/dev/null 2>&1 || PKGS_TO_INSTALL+=(wlr-randr)
+      command -v xrandr >/dev/null 2>&1 || PKGS_TO_INSTALL+=(x11-xserver-utils)
+    fi
   fi
 
   if [ "$INSTALL_ZRAM" = true ]; then
@@ -436,31 +509,35 @@ echo "Setup complete!"
 echo "  URL:             $URL"
 echo "  Refresh:         ${REFRESH_MINUTES} min (mode: $REFRESH_MODE)"
 echo "  Resolution:      $RESOLUTION${DISPLAY_OUTPUT:+ (output: $DISPLAY_OUTPUT)}"
+echo "  Page zoom:       ${ZOOM_PERCENT}%"
+echo "  Password store:  $PASSWORD_STORE"
 echo "  Incognito:       $INCOGNITO"
 echo "  Boot delay:      ${BOOT_DELAY_SECONDS}s"
 echo ""
 echo "Tips:"
 echo "  - Press Alt+F4 on a connected keyboard to exit kiosk mode."
-echo "  - Re-run ./bin/setup anytime to change the URL or settings."
-echo "  - Run ./bin/diagnose to check power throttling, RAM/swap, and logs."
+echo "  - Run ~/.local/bin/pi-kiosk --login to open Chromium windowed and sign in."
+echo "  - Re-run ./bin/setup anytime to change the URL, zoom, or settings."
+echo "  - Run ./bin/diagnose to check power throttling, RAM/swap, display modes, and logs."
 
 if [ "$NON_INTERACTIVE" = false ]; then
   echo ""
   echo "What would you like to do now?"
   echo "  1) Reboot now (recommended to test automatic startup)"
   echo "  2) Start kiosk now (without rebooting)"
-  echo "  3) Finish (kiosk will start on next reboot)"
-  read -r -p "Choose [1/2/3] (default: 3): " post_action
-  post_action="${post_action:-3}"
+  echo "  3) Open Chromium windowed to sign in first"
+  echo "  4) Finish (kiosk will start on next reboot)"
+  read -r -p "Choose [1/2/3/4] (default: 4): " post_action
+  post_action="${post_action:-4}"
   case "$post_action" in
     1)
       echo "Rebooting..."
-      sudo reboot
+      systemctl reboot 2>/dev/null || sudo reboot
       ;;
     2)
       if [ -z "${DISPLAY:-}" ] && [ -z "${WAYLAND_DISPLAY:-}" ]; then
         echo "No graphical DISPLAY/WAYLAND_DISPLAY detected in this shell (e.g. plain SSH)."
-        echo "Reboot the Pi (sudo reboot) so the desktop session starts the kiosk automatically."
+        echo "Reboot the Pi (systemctl reboot) so the desktop session starts the kiosk automatically."
       else
         pkill -f "$INSTALL_BIN" 2>/dev/null || true
         sleep 1
@@ -468,8 +545,18 @@ if [ "$NON_INTERACTIVE" = false ]; then
         echo "Kiosk started in background (logs: ~/.local/state/pi-kiosk/kiosk.log)."
       fi
       ;;
+    3)
+      if [ -z "${DISPLAY:-}" ] && [ -z "${WAYLAND_DISPLAY:-}" ]; then
+        echo "No graphical DISPLAY/WAYLAND_DISPLAY detected in this shell (e.g. plain SSH)."
+        echo "Run ~/.local/bin/pi-kiosk --login from the Pi desktop terminal."
+      else
+        pkill -f "$INSTALL_BIN" 2>/dev/null || true
+        sleep 1
+        "$INSTALL_BIN" --login
+      fi
+      ;;
     *)
-      echo "Done. Reboot when ready with: sudo reboot"
+      echo "Done. Reboot when ready with: systemctl reboot"
       ;;
   esac
 fi

@@ -6,17 +6,26 @@ STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/pi-kiosk"
 LOG_FILE="$STATE_DIR/kiosk.log"
 LOCK_FILE="/tmp/pi-kiosk-$(id -u).lock"
 NO_DELAY=false
+LOGIN_MODE=false
 
 for arg in "$@"; do
   case "$arg" in
     --no-delay)
       NO_DELAY=true
       ;;
+    --login)
+      LOGIN_MODE=true
+      NO_DELAY=true
+      ;;
     -h|--help)
       cat <<'EOF'
-Usage: pi-kiosk [--no-delay]
+Usage: pi-kiosk [--no-delay] [--login]
 
 Launches Chromium in fullscreen kiosk mode using ~/.config/pi-kiosk/config.
+Options:
+  --no-delay   Skip the boot settle delay and launch immediately
+  --login      Open Chromium windowed (non-kiosk) with the kiosk profile/flags
+               so you can sign in to the site, then close Chromium when done
 Run ./bin/setup first to create or update the configuration.
 EOF
       exit 0
@@ -44,6 +53,10 @@ if command -v flock >/dev/null 2>&1; then
   exec 9>"$LOCK_FILE"
   if ! flock -n 9; then
     log "Another pi-kiosk instance is already running; exiting."
+    if [ "$LOGIN_MODE" = true ]; then
+      echo "Another pi-kiosk instance is already running. Close it first (Alt+F4 or: pkill -f pi-kiosk)." >&2
+      exit 1
+    fi
     exit 0
   fi
 fi
@@ -63,6 +76,8 @@ BOOT_DELAY_SECONDS=10
 NET_WAIT_SECONDS=90
 RESOLUTION=""
 DISPLAY_OUTPUT=""
+ZOOM_PERCENT="100"
+PASSWORD_STORE="system"
 EXTRA_CHROMIUM_ARGS=""
 
 # shellcheck disable=SC1090
@@ -84,6 +99,10 @@ fi
 if ! [[ "$NET_WAIT_SECONDS" =~ ^[0-9]+$ ]]; then
   NET_WAIT_SECONDS=90
 fi
+if ! [[ "$ZOOM_PERCENT" =~ ^[0-9]+$ ]] || [ "$ZOOM_PERCENT" -lt 25 ] || [ "$ZOOM_PERCENT" -gt 300 ]; then
+  log "WARN: Invalid ZOOM_PERCENT='$ZOOM_PERCENT'; defaulting to 100."
+  ZOOM_PERCENT=100
+fi
 
 REFRESH_SECONDS=$((REFRESH_MINUTES * 60))
 
@@ -94,7 +113,22 @@ if [ -z "$CHROME" ]; then
   exit 1
 fi
 
-log "Starting pi-kiosk (url=$URL, refresh=${REFRESH_MINUTES}m, mode=$REFRESH_MODE, resolution=${RESOLUTION:-auto}, incognito=$INCOGNITO, chrome=$CHROME)"
+if [ "$LOGIN_MODE" = true ]; then
+  if [ "$INCOGNITO" = "true" ]; then
+    echo "Warning: INCOGNITO is set to 'true' in $CONFIG_FILE — logins will NOT persist after closing." >&2
+  fi
+  LOGIN_ARGS=(--no-first-run --no-default-browser-check)
+  if [ "$PASSWORD_STORE" = "basic" ]; then
+    LOGIN_ARGS+=(--password-store=basic)
+  fi
+  echo "Opening Chromium windowed for sign-in (password store: $PASSWORD_STORE)."
+  echo "Sign in to your page, then close Chromium when finished."
+  "$CHROME" "${LOGIN_ARGS[@]}" "$URL"
+  echo "Done. Start the kiosk with: ~/.local/bin/pi-kiosk --no-delay &"
+  exit 0
+fi
+
+log "Starting pi-kiosk (url=$URL, refresh=${REFRESH_MINUTES}m, mode=$REFRESH_MODE, resolution=${RESOLUTION:-auto}, zoom=${ZOOM_PERCENT}%, password_store=$PASSWORD_STORE, incognito=$INCOGNITO, chrome=$CHROME)"
 
 if [ "$NO_DELAY" = false ] && [ "$BOOT_DELAY_SECONDS" -gt 0 ]; then
   log "Waiting ${BOOT_DELAY_SECONDS}s for desktop to settle..."
@@ -213,7 +247,7 @@ CHROME_ARGS=(
   --disable-infobars
   --disable-session-crashed-bubble
   --no-first-run
-  --password-store=basic
+  --no-default-browser-check
   --disk-cache-dir=/dev/null
   --disk-cache-size=1
   --disable-background-networking
@@ -221,6 +255,17 @@ CHROME_ARGS=(
   --disable-translate
   --check-for-update-interval=31536000
 )
+
+# Only force basic password store when opted in; otherwise use the desktop
+# keyring so Chromium can read cookies from an existing normal login session.
+if [ "$PASSWORD_STORE" = "basic" ]; then
+  CHROME_ARGS+=(--password-store=basic)
+fi
+
+if [ "$ZOOM_PERCENT" -ne 100 ]; then
+  scale_factor="$(LC_ALL=C awk -v p="$ZOOM_PERCENT" 'BEGIN { printf "%.2f", p / 100 }')"
+  CHROME_ARGS+=(--high-dpi-support=1 "--force-device-scale-factor=$scale_factor")
+fi
 
 if [ "$INCOGNITO" = "true" ]; then
   CHROME_ARGS+=(--incognito)
