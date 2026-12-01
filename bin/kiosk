@@ -123,7 +123,7 @@ if [ "$LOGIN_MODE" = true ]; then
   fi
   echo "Opening Chromium windowed for sign-in (password store: $PASSWORD_STORE)."
   echo "Sign in to your page, then close Chromium when finished."
-  "$CHROME" "${LOGIN_ARGS[@]}" "$URL"
+  "$CHROME" "${LOGIN_ARGS[@]}" "$URL" 9>&-
   echo "Done. Start the kiosk with: ~/.local/bin/pi-kiosk --no-delay &"
   exit 0
 fi
@@ -287,12 +287,19 @@ clear_crash_flags() {
 }
 
 REFRESH_PID=""
+CHILD_PID=""
+STOPPING=false
 cleanup() {
+  STOPPING=true
   if [ -n "$REFRESH_PID" ]; then
     kill "$REFRESH_PID" 2>/dev/null || true
   fi
+  if [ -n "$CHILD_PID" ]; then
+    kill "$CHILD_PID" 2>/dev/null || true
+  fi
 }
-trap cleanup EXIT TERM INT
+trap cleanup EXIT
+trap 'cleanup; exit 0' TERM INT
 
 if [ "$REFRESH_MODE" = "f5" ] && [ "$REFRESH_SECONDS" -gt 0 ]; then
   (
@@ -306,7 +313,7 @@ if [ "$REFRESH_MODE" = "f5" ] && [ "$REFRESH_SECONDS" -gt 0 ]; then
         log "WARN: Neither wtype nor xdotool available for F5 refresh."
       fi
     done
-  ) &
+  ) 9>&- &
   REFRESH_PID=$!
 fi
 
@@ -316,16 +323,18 @@ while true; do
   start_ts="$(date +%s)"
 
   if [ "$REFRESH_MODE" = "restart" ] && [ "$REFRESH_SECONDS" -gt 0 ]; then
-    set +e
-    timeout -k 15 -s TERM "$REFRESH_SECONDS" "$CHROME" "${CHROME_ARGS[@]}" "$URL"
-    status=$?
-    set -e
+    timeout -k 15 -s TERM "$REFRESH_SECONDS" "$CHROME" "${CHROME_ARGS[@]}" "$URL" 9>&- &
   else
-    set +e
-    "$CHROME" "${CHROME_ARGS[@]}" "$URL"
-    status=$?
-    set -e
+    "$CHROME" "${CHROME_ARGS[@]}" "$URL" 9>&- &
   fi
+  CHILD_PID=$!
+  set +e
+  wait "$CHILD_PID"
+  status=$?
+  set -e
+  CHILD_PID=""
+
+  [ "$STOPPING" = true ] && break
 
   elapsed=$(( $(date +%s) - start_ts ))
 
